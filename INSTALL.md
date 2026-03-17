@@ -1,64 +1,66 @@
-# check-inet — установка на OpenWrt
+# check-inet
+
+Сервис для OpenWrt, который блокирует ICMP (ping) когда пропадает доступ в интернет.
+Используется чтобы MikroTik через **gateway ping check** автоматически переключал маршрут на резервный канал.
+
+## Как это работает
+
+```
+MikroTik → ping → OpenWrt (gateway IP)
+                      ↓
+              [curl generate_204]
+              ✓ HTTP 204  → отвечает на ping → маршрут активен
+              ✗ иной код  → DROP ICMP        → маршрут неактивен → failover
+```
+
+Проверка идёт через `http://connectivitycheck.gstatic.com/generate_204` — стандартный эндпоинт Android/Chrome для определения наличия интернета. Возвращает `204` если всё ок. При редиректе провайдера на страницу оплаты вернётся другой код — сервис это корректно обработает.
 
 ## Структура файлов
 
 ```
 /opt/check-inet/
-├── check-inet.sh       # основной демон
-└── check-inet.conf     # конфигурация
+├── check-inet.sh    # демон
+├── check-inet.conf  # конфигурация
+├── init.d           # procd init-скрипт
+├── install.sh
+├── uninstall.sh
+└── deploy.sh        # деплой через SSH + tar pipe
 
-/etc/init.d/check-inet  # симлинк → /opt/check-inet/init.d/check-inet
-/usr/sbin/check-inet    # симлинк → /opt/check-inet/check-inet.sh  (опционально)
+/etc/init.d/check-inet  → /opt/check-inet/init.d
+/usr/sbin/check-inet    → /opt/check-inet/check-inet.sh
 ```
 
-## Установка
+## Деплой и установка
 
 ```sh
-# 1. Создать директорию
-mkdir -p /opt/check-inet
+# С машины разработчика — скопировать файлы на роутер
+./deploy.sh root@192.168.1.1
+./deploy.sh root@192.168.1.1 --port 2222   # если SSH на нестандартном порту
 
-# 2. Скопировать файлы (или через scp/sftp)
-scp opt/check-inet/check-inet.sh  root@router:/opt/check-inet/
-scp opt/check-inet/check-inet.conf root@router:/opt/check-inet/
-scp etc/init.d/check-inet          root@router:/etc/init.d/
-
-# 3. Сделать исполняемыми
-chmod +x /opt/check-inet/check-inet.sh
-chmod +x /etc/init.d/check-inet
-
-# 4. (Рекомендуется) Установить netcat для точной проверки TCP-порта
-opkg update && opkg install netcat
-
-# 5. Включить автозапуск и запустить
-/etc/init.d/check-inet enable
-/etc/init.d/check-inet start
+# На роутере — установить
+sh /opt/check-inet/install.sh
 ```
 
-## Конфигурация (/opt/check-inet/check-inet.conf)
+## Конфигурация
+
+`/opt/check-inet/check-inet.conf`
 
 | Параметр | По умолчанию | Описание |
 |---|---|---|
-| `CHECK_HOST` | `8.8.8.8` | IP для проверки доступа |
-| `CHECK_PORT` | `53` | Порт для проверки |
-| `CHECK_INTERVAL` | `10` | Интервал проверок (сек) |
-| `CHECK_TIMEOUT` | `5` | Таймаут ожидания (сек) |
-| `FAIL_THRESHOLD` | `2` | Провалов до блокировки ICMP |
-| `PASS_THRESHOLD` | `2` | Успехов до разблокировки ICMP |
+| `CHECK_URL` | `http://connectivitycheck.gstatic.com/generate_204` | URL проверки (ожидаем HTTP 204) |
+| `CHECK_INTERVAL` | `10` | Интервал между проверками (сек) |
+| `CHECK_TIMEOUT` | `5` | Таймаут curl (сек) |
+| `FAIL_THRESHOLD` | `2` | Провалов подряд до блокировки ICMP |
+| `PASS_THRESHOLD` | `2` | Успехов подряд до разблокировки ICMP |
 | `MIKROTIK_SRC` | `` | IP MikroTik (пусто = блокировать для всех) |
 | `NFT_TABLE` | `check_inet` | Имя таблицы nftables |
 
-## MikroTik — настройка gateway check
+## MikroTik
 
-На MikroTik в маршруте через OpenWrt:
 ```
 /ip route
 add dst-address=0.0.0.0/0 gateway=<OpenWrt-IP> check-gateway=ping
 ```
-
-При потере интернета:
-1. OpenWrt перестаёт отвечать на ping
-2. MikroTik помечает маршрут как недоступный
-3. MikroTik переключается на резервный маршрут
 
 ## Управление
 
@@ -66,7 +68,6 @@ add dst-address=0.0.0.0/0 gateway=<OpenWrt-IP> check-gateway=ping
 /etc/init.d/check-inet start
 /etc/init.d/check-inet stop
 /etc/init.d/check-inet restart
-/etc/init.d/check-inet status
 
 # Логи
 logread | grep check-inet
@@ -75,10 +76,12 @@ logread | grep check-inet
 ## Диагностика
 
 ```sh
-# Проверить nftables таблицу
+# Статус nftables
 nft list table inet check_inet
 
-# Ручная проверка доступности
-nc -z -w 5 8.8.8.8 53 && echo OK || echo FAIL
-nslookup -timeout=5 google.com 8.8.8.8
+# Ручная проверка
+curl -s --max-time 5 -o /dev/null -w "%{http_code}" http://connectivitycheck.gstatic.com/generate_204
+
+# Удалить
+sh /opt/check-inet/uninstall.sh
 ```
